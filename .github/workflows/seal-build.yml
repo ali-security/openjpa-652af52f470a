@@ -1,0 +1,116 @@
+# Sealed-libraries build for OpenJPA 2.4.3.
+# Upstream Apache OpenJPA has no GitHub Actions CI; this workflow mirrors the
+# project's own release build (README.txt / openjpa-project: `mvn install` on the
+# whole reactor, default test-derby profile with embedded Derby) using the
+# toolchain recorded in the released jar manifest (Build-Jdk 1.7.0_79, Maven 3.5.2).
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      JDK_TARBALL: zulu7.56.0.11-ca-jdk7.0.352-linux_x64
+      MAVEN_VERSION: 3.5.2
+      # PermGen is exhausted by the openjpa-project assembly otherwise; JDK 7
+      # needs TLSv1.2 forced to talk to Maven Central.
+      MAVEN_OPTS: "-Xmx2g -XX:MaxPermSize=512m -Dhttps.protocols=TLSv1.2"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-tools
+          key: seal-tools-${{ env.JDK_TARBALL }}-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-openjpa-${{ hashFiles('**/pom.xml') }}
+          restore-keys: m2-openjpa-
+
+      - name: Install JDK 7 and Maven 3.5.2
+        run: |
+          set -euo pipefail
+          mkdir -p ~/seal-tools
+          cd ~/seal-tools
+          if [ ! -d "$JDK_TARBALL" ]; then
+            curl -fsSL -o jdk.tgz "https://cdn.azul.com/zulu/bin/${JDK_TARBALL}.tar.gz"
+            tar xzf jdk.tgz && rm jdk.tgz
+          fi
+          if [ ! -d "apache-maven-$MAVEN_VERSION" ]; then
+            curl -fsSL -o mvn.tgz "https://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/apache-maven-$MAVEN_VERSION-bin.tar.gz"
+            tar xzf mvn.tgz && rm mvn.tgz
+          fi
+          echo "JAVA_HOME=$HOME/seal-tools/$JDK_TARBALL" >> "$GITHUB_ENV"
+          echo "$HOME/seal-tools/$JDK_TARBALL/bin" >> "$GITHUB_PATH"
+          echo "$HOME/seal-tools/apache-maven-$MAVEN_VERSION/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test (mvn install)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          java -version
+          # surefire 2.18.1: the root pom default (2.19.1) mis-handles the
+          # `org/apache/openjpa/**/*.*.class` excludes in slice/validation/slf4j
+          # poms and silently runs zero tests in those modules.
+          ARGS="-B -V -e clean install -Dmaven.surefire.version=2.18.1 -Dcheckstyle.skip=true -Drat.skip=true -Dfindbugs.skip=true"
+          if [ -n "$TEST_FILTER" ]; then
+            ARGS="$ARGS -Dtest=$TEST_FILTER -DfailIfNoTests=false"
+          fi
+          mvn $ARGS
+
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, xml.etree.ElementTree as ET
+          from collections import defaultdict
+          mods = defaultdict(lambda: [0, 0, 0, 0])
+          skipped = defaultdict(list)
+          for f in glob.glob("**/target/surefire-reports/TEST-*.xml", recursive=True):
+              mod = f.split("/target/surefire-reports/")[0]
+              try:
+                  r = ET.parse(f).getroot()
+              except ET.ParseError:
+                  continue
+              m = mods[mod]
+              m[0] += int(r.get("tests", 0)); m[1] += int(r.get("failures", 0))
+              m[2] += int(r.get("errors", 0)); m[3] += int(r.get("skipped", 0))
+              for tc in r.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      reason = (s.get("message") or "ignored by @Ignore / assumption (no message)").strip()
+                      skipped[reason].append("%s.%s" % (tc.get("classname"), tc.get("name")))
+          tot = [0, 0, 0, 0]
+          print("%-60s %7s %7s %7s %7s" % ("module", "run", "fail", "error", "skip"))
+          for mod in sorted(mods):
+              m = mods[mod]
+              tot = [a + b for a, b in zip(tot, m)]
+              print("%-60s %7d %7d %7d %7d" % (mod, m[0], m[1], m[2], m[3]))
+          print("SKIPPED TESTS (by reason):")
+          for reason, tests in sorted(skipped.items()):
+              print("  SKIP reason=%r count=%d: %s" % (reason[:150], len(tests), ", ".join(tests)[:1500]))
+          passed = tot[0] - tot[1] - tot[2] - tot[3]
+          print("TOTAL tests run=%d passed=%d failures=%d errors=%d skipped=%d" % (tot[0], passed, tot[1], tot[2], tot[3]))
+          EOF
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openjpa-all
+          path: |
+            openjpa-all/target/openjpa-all-2.4.3.jar
+            openjpa-all/target/openjpa-all-2.4.3-tests.jar
+          if-no-files-found: error
