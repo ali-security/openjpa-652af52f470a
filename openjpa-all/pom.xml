@@ -67,6 +67,18 @@
                     <execution>
                         <phase>none</phase>
                     </execution>
+                    <!--
+                         Keep the commons-beanutils regression tests out of
+                         the (otherwise empty) tests jar.
+                    -->
+                    <execution>
+                        <id>attach-tests</id>
+                        <configuration>
+                            <excludes>
+                                <exclude>org/**</exclude>
+                            </excludes>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
 
